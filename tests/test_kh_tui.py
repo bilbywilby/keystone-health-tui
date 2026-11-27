@@ -1,7 +1,8 @@
 import curses
+import hashlib
 import importlib.util
-import json
 from pathlib import Path
+import subprocess
 import pytest
 
 
@@ -36,7 +37,6 @@ def test_salt_manager_fail_closed_and_workspace_vault(tmp_path: Path, monkeypatc
     tui = load_tui_module()
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "fake_home")
     monkeypatch.delenv("KEYSTONE_PII_SALT", raising=False)
-
     with pytest.raises(SystemExit) as exc_info:
         tui.SaltManager.get_salt(workspace_dir=tmp_path, require_vault=True)
     assert exc_info.value.code == 1
@@ -117,3 +117,86 @@ def test_lmp_save_and_load_roundtrip(tmp_path: Path, monkeypatch):
     assert reloaded.lmp_state["version"] == 1
     assert reloaded.lmp_state["payload"] == {"note": "persisted"}
     assert (reloaded.state_file.stat().st_mode & 0o777) == 0o600
+    assert (tmp_path / ".keystone_lmp.lock").exists()
+
+
+def test_check_citations_synergy_subprocess_paths(tmp_path: Path, monkeypatch):
+    tui = load_tui_module()
+    auditor = tmp_path / "keystone-cit.py"
+    auditor.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    class DummyCompleted:
+        def __init__(self, returncode: int, stdout: str = "", stderr: str = ""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: DummyCompleted(0, stdout="clean\n"),
+    )
+    msg_ok, code_ok = tui.check_citations_synergy(tmp_path, auditor_script=auditor)
+    assert code_ok == 0
+    assert "synchronized" in msg_ok.lower()
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: DummyCompleted(1, stdout="orphan citation detected\n"),
+    )
+    msg_drift, code_drift = tui.check_citations_synergy(tmp_path, auditor_script=auditor)
+    assert code_drift == 1
+    assert "drift" in msg_drift.lower()
+
+    def raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=10)
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout)
+    msg_err, code_err = tui.check_citations_synergy(tmp_path, auditor_script=auditor)
+    assert code_err == 2
+    assert "failed" in msg_err.lower()
+
+
+def test_inspect_workspace_live_manifest_and_git(tmp_path: Path, monkeypatch):
+    tui = load_tui_module()
+    repo_dir = tmp_path / "sample_repo"
+    (repo_dir / "data").mkdir(parents=True)
+    payload_bytes = b"rate_cap=15.97\n"
+    expected_hash = hashlib.sha256(payload_bytes).hexdigest()
+    (repo_dir / "data" / "rates.txt").write_bytes(payload_bytes)
+    (repo_dir / "MANIFEST.sha256").write_text(
+        f"{expected_hash}  data/rates.txt\n"
+        f"{'0' * 64}  data/missing.txt\n",
+        encoding="utf-8",
+    )
+    (repo_dir / ".git").mkdir()
+
+    class DummyProc:
+        def __init__(self, returncode: int, stdout: str):
+            self.returncode = returncode
+            self.stdout = stdout
+
+    def fake_run(cmd, *args, **kwargs):
+        if "rev-parse" in cmd:
+            return DummyProc(0, "main\n")
+        if "status" in cmd:
+            return DummyProc(0, " M data/rates.txt\n")
+        return DummyProc(0, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    ws = tui.inspect_workspace(tmp_path)
+    assert ws["repo_count"] == 1
+    info = ws["repos"][0]
+    assert info["name"] == "sample_repo"
+    assert info["has_git"] is True
+    assert info["git_branch"] == "main"
+    assert info["git_dirty"] is True
+    assert info["manifest_lines"] == 2
+    assert info["manifest_verified"] == 1
+    assert info["manifest_issues"] == 1
+
+    summary = tui.render_summary_report(tmp_path)
+    assert "main*" in summary
+    assert "verified=1 issues=1" in summary

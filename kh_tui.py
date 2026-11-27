@@ -47,6 +47,7 @@ PY2027_METRICS = {
 SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 NPI_PATTERN = re.compile(r"\b[12]\d{9}\b")
 EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class SaltManager:
@@ -74,7 +75,6 @@ class SaltManager:
         home_salt = Path.home() / SALT_FILENAME
         if home_salt not in candidates:
             candidates.append(home_salt)
-
         for path in candidates:
             if path.exists():
                 value = path.read_text(encoding="utf-8").strip()
@@ -91,7 +91,6 @@ class SaltManager:
 
         if explicit_salt:
             return explicit_salt
-
         env_salt = os.environ.get(cls.ENV_VAR, "").strip()
         if env_salt:
             return env_salt
@@ -240,24 +239,115 @@ def apply_lmp_update(
     return True, f"ACCEPTED v={incoming_version} (hash={next_hash[:12]})", updated
 
 
+def _file_sha256(file_path: Path) -> str:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def audit_manifest(repo_dir: Path) -> dict[str, int]:
+    """Audit MANIFEST.sha256 entries inside repo_dir against files on disk."""
+    manifest = repo_dir / "MANIFEST.sha256"
+    if not manifest.exists() or not manifest.is_file():
+        return {"lines": 0, "verified": 0, "issues": 0}
+
+    raw_lines = manifest.read_text(encoding="utf-8", errors="replace").splitlines()
+    verified = 0
+    issues = 0
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "  " in stripped:
+            expected_hash, rel_path = stripped.split("  ", 1)
+        else:
+            parts = stripped.split(None, 1)
+            if len(parts) != 2:
+                issues += 1
+                continue
+            expected_hash, rel_path = parts[0], parts[1]
+
+        expected_hash = expected_hash.strip().lower()
+        rel_path = rel_path.strip()
+        if not SHA256_HEX_RE.match(expected_hash) or not rel_path:
+            issues += 1
+            continue
+
+        target = repo_dir / rel_path
+        if not target.exists() or not target.is_file():
+            issues += 1
+            continue
+
+        try:
+            actual_hash = _file_sha256(target)
+        except OSError:
+            issues += 1
+            continue
+
+        if actual_hash != expected_hash:
+            issues += 1
+        else:
+            verified += 1
+
+    return {"lines": len(raw_lines), "verified": verified, "issues": issues}
+
+
+def _inspect_git_repo(repo_dir: Path) -> tuple[bool, str, bool]:
+    has_git = (repo_dir / ".git").exists()
+    if not has_git:
+        return False, "none", False
+
+    branch = "detached"
+    dirty = False
+    try:
+        branch_res = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if branch_res.returncode == 0 and branch_res.stdout.strip():
+            branch = branch_res.stdout.strip()
+
+        status_res = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if status_res.returncode == 0:
+            dirty = bool(status_res.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    return True, branch, dirty
+
+
 def inspect_workspace(workspace_dir: Path) -> dict[str, Any]:
-    """Inspect repo health, manifest line count, and workerd Android arm64 status."""
+    """Inspect repo health, live manifest integrity, git status, and Android arm64 build gate."""
     repos: list[dict[str, Any]] = []
     if workspace_dir.exists() and workspace_dir.is_dir():
         for entry in sorted(workspace_dir.iterdir()):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
-            manifest = entry / "MANIFEST.sha256"
-            manifest_lines = 0
-            if manifest.exists():
-                manifest_lines = len(
-                    manifest.read_text(encoding="utf-8", errors="replace").splitlines()
-                )
+            manifest_stats = audit_manifest(entry)
+            has_git, git_branch, git_dirty = _inspect_git_repo(entry)
             repos.append(
                 {
                     "name": entry.name,
-                    "has_git": (entry / ".git").exists(),
-                    "manifest_lines": manifest_lines,
+                    "has_git": has_git,
+                    "git_branch": git_branch,
+                    "git_dirty": git_dirty,
+                    "manifest_lines": manifest_stats["lines"],
+                    "manifest_verified": manifest_stats["verified"],
+                    "manifest_issues": manifest_stats["issues"],
                 }
             )
 
@@ -300,8 +390,12 @@ def render_summary_report(workspace_dir: Path) -> str:
         ),
     ]
     for repo in ws["repos"]:
+        dirty_tag = "*" if repo.get("git_dirty") else ""
+        branch_info = f"{repo.get('git_branch', 'none')}{dirty_tag}" if repo["has_git"] else "no-git"
         lines.append(
-            f"  - {repo['name']}: git={repo['has_git']} manifest_lines={repo['manifest_lines']}"
+            f"  - {repo['name']}: git={branch_info} "
+            f"manifest_lines={repo['manifest_lines']} "
+            f"verified={repo['manifest_verified']} issues={repo['manifest_issues']}"
         )
     return "\n".join(lines)
 
@@ -556,9 +650,10 @@ class ForensicTUI:
             self._draw_line(5, cit_msg, cit_attr)
             y = 7
             for repo in ws["repos"][:10]:
+                branch_txt = repo.get("git_branch", "none") if repo["has_git"] else "no-git"
                 self._draw_line(
                     y,
-                    f"  - {repo['name']}: git={repo['has_git']} | MANIFEST.sha256 lines={repo['manifest_lines']}",
+                    f"  - {repo['name']}: git={branch_txt} | ok={repo['manifest_verified']} err={repo['manifest_issues']}",
                 )
                 y += 1
 

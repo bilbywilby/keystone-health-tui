@@ -1,0 +1,53 @@
+name: Keystone Health TUI Tests
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test-tui:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Enforce and verify POSIX file permissions
+        run: |
+          set -euo pipefail
+          chmod 0700 kh_tui.py setup_salt.py
+          chmod 0600 tests/test_kh_tui.py .github/workflows/tui_test.yml
+
+          check_mode() {
+            local file="$1"
+            local expected="$2"
+            local actual
+            actual="$(stat -c '%a' "$file")"
+            if [ "$actual" != "$expected" ]; then
+              echo "Permission mismatch for $file: expected $expected, got $actual" >&2
+              exit 1
+            fi
+          }
+
+          check_mode "kh_tui.py" "700"
+          check_mode "setup_salt.py" "700"
+          check_mode "tests/test_kh_tui.py" "600"
+          check_mode ".github/workflows/tui_test.yml" "600"
+
+      - name: Run pytest suite
+        run: |
+          set -euo pipefail
+          pytest -v
+
+      - name: Verify CLI summary output on temp workspace
+        run: |
+          set -euo pipefail
+          tmp_ws="$(mktemp -d)"
+          trap 'rm -rf "$tmp_ws"' EXIT
+          python3 kh_tui.py --workspace "$tmp_ws" --summary | grep -q "KEYSTONE HEALTH FORENSIC NAVIGATOR"

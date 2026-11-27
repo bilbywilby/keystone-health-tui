@@ -1,5 +1,8 @@
+import curses
 import importlib.util
+import json
 from pathlib import Path
+import pytest
 
 
 def load_tui_module():
@@ -19,6 +22,29 @@ def test_fmv_and_variance_tiers():
     assert tui.classify_variance(135.0, fmv)["tier"] == "PASS"
     assert tui.classify_variance(150.0, fmv)["tier"] == "POTENTIAL_AUDIT"
     assert tui.classify_variance(200.0, fmv)["tier"] == "CRITICAL_OVERCHARGE"
+
+
+def test_variance_color_attr_tiers():
+    tui = load_tui_module()
+    crit_attr = tui.variance_color_attr("CRITICAL_OVERCHARGE", colors_enabled=False)
+    pass_attr = tui.variance_color_attr("PASS", colors_enabled=False)
+    assert crit_attr & curses.A_BOLD
+    assert pass_attr == curses.A_NORMAL
+
+
+def test_salt_manager_fail_closed_and_workspace_vault(tmp_path: Path, monkeypatch):
+    tui = load_tui_module()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "fake_home")
+    monkeypatch.delenv("KEYSTONE_PII_SALT", raising=False)
+
+    with pytest.raises(SystemExit) as exc_info:
+        tui.SaltManager.get_salt(workspace_dir=tmp_path, require_vault=True)
+    assert exc_info.value.code == 1
+
+    vault_file = tmp_path / ".keystone.salt"
+    vault_file.write_text("deadbeef" * 8 + "\n", encoding="utf-8")
+    loaded = tui.SaltManager.get_salt(workspace_dir=tmp_path, require_vault=True)
+    assert loaded == "deadbeef" * 8
 
 
 def test_pii_scrubber_deterministic_and_reversible_token_format():
@@ -53,6 +79,13 @@ def test_lmp_version_conflict_rule():
     assert next_state["prev_hash"] == "abc"
 
 
+def test_check_citations_synergy_missing_script(tmp_path: Path):
+    tui = load_tui_module()
+    msg, code = tui.check_citations_synergy(tmp_path)
+    assert code == 2
+    assert "not found" in msg.lower()
+
+
 def test_summary_report_and_atomic_write(tmp_path: Path):
     tui = load_tui_module()
     target = tmp_path / "state.json"
@@ -64,3 +97,23 @@ def test_summary_report_and_atomic_write(tmp_path: Path):
     assert "15.97%" in summary
     assert "10.28%" in summary
     assert "94,700,000" in summary
+
+
+def test_lmp_save_and_load_roundtrip(tmp_path: Path, monkeypatch):
+    tui = load_tui_module()
+    monkeypatch.setattr(curses, "has_colors", lambda: False)
+
+    class DummyScreen:
+        def getmaxyx(self):
+            return (24, 80)
+
+    app = tui.ForensicTUI(DummyScreen(), tmp_path, "test-salt")
+    ok, _, updated = tui.apply_lmp_update(app.lmp_state, 1, {"note": "persisted"})
+    assert ok
+    app.lmp_state = updated
+    app._save_lmp_state()
+
+    reloaded = tui.ForensicTUI(DummyScreen(), tmp_path, "test-salt")
+    assert reloaded.lmp_state["version"] == 1
+    assert reloaded.lmp_state["payload"] == {"note": "persisted"}
+    assert (reloaded.state_file.stat().st_mode & 0o777) == 0o600

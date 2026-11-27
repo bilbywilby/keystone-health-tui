@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -19,6 +20,12 @@ from typing import Any
 FMV_PASS_MAX_PCT = 15.0
 FMV_CRITICAL_MIN_PCT = 40.0
 DEFAULT_STALE_DAYS = 180
+SALT_FILENAME = ".keystone.salt"
+
+COLOR_PAIR_PASS = 1
+COLOR_PAIR_AUDIT = 2
+COLOR_PAIR_CRITICAL = 3
+COLOR_PAIR_HEADER = 4
 
 PY2027_METRICS = {
     "individual_approved_pct": 15.97,
@@ -40,6 +47,69 @@ PY2027_METRICS = {
 SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 NPI_PATTERN = re.compile(r"\b[12]\d{9}\b")
 EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+
+class SaltManager:
+    """Resolves PII HMAC salt from a 0600 vault file, environment variable, or fail-closed exit."""
+
+    ENV_VAR = "KEYSTONE_PII_SALT"
+
+    @classmethod
+    def salt_path_for(cls, workspace_dir: Path) -> Path:
+        workspace_salt = workspace_dir / SALT_FILENAME
+        if workspace_salt.exists():
+            return workspace_salt
+        return Path.home() / SALT_FILENAME
+
+    @classmethod
+    def get_salt(
+        cls,
+        workspace_dir: Path | None = None,
+        explicit_salt: str | None = None,
+        require_vault: bool = False,
+    ) -> str:
+        candidates: list[Path] = []
+        if workspace_dir is not None:
+            candidates.append(workspace_dir / SALT_FILENAME)
+        home_salt = Path.home() / SALT_FILENAME
+        if home_salt not in candidates:
+            candidates.append(home_salt)
+
+        for path in candidates:
+            if path.exists():
+                value = path.read_text(encoding="utf-8").strip()
+                if value:
+                    return value
+
+        if require_vault:
+            print("CRITICAL ERROR: No secure salt found!", file=sys.stderr)
+            print(
+                f"Run 'python3 setup_salt.py' or set {cls.ENV_VAR}.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        if explicit_salt:
+            return explicit_salt
+
+        env_salt = os.environ.get(cls.ENV_VAR, "").strip()
+        if env_salt:
+            return env_salt
+
+        return "keystone-local-salt"
+
+
+def resolve_salt(
+    workspace_dir: Path,
+    explicit_salt: str | None = None,
+    require_vault: bool = False,
+) -> str:
+    """Compatibility wrapper around SaltManager.get_salt."""
+    return SaltManager.get_salt(
+        workspace_dir=workspace_dir,
+        explicit_salt=explicit_salt,
+        require_vault=require_vault,
+    )
 
 
 def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
@@ -105,10 +175,12 @@ def classify_variance(billed_amount: float, fmv_amount: float) -> dict[str, Any]
         return {
             "fmv": round(fmv_amount, 2),
             "billed": round(billed_amount, 2),
+            "diff": round(billed_amount - fmv_amount, 2),
             "variance_pct": 0.0,
             "tier": "INVALID_FMV",
         }
-    variance_pct = round(((billed_amount - fmv_amount) / fmv_amount) * 100.0, 2)
+    diff = billed_amount - fmv_amount
+    variance_pct = round((diff / fmv_amount) * 100.0, 2)
     if variance_pct < FMV_PASS_MAX_PCT:
         tier = "PASS"
     elif variance_pct <= FMV_CRITICAL_MIN_PCT:
@@ -118,9 +190,23 @@ def classify_variance(billed_amount: float, fmv_amount: float) -> dict[str, Any]
     return {
         "fmv": round(fmv_amount, 2),
         "billed": round(billed_amount, 2),
+        "diff": round(diff, 2),
         "variance_pct": variance_pct,
         "tier": tier,
     }
+
+
+def variance_color_attr(tier: str, colors_enabled: bool = True) -> int:
+    """Map FMV risk tier to curses color/style attributes."""
+    if not colors_enabled:
+        return curses.A_BOLD if tier == "CRITICAL_OVERCHARGE" else curses.A_NORMAL
+    if tier == "CRITICAL_OVERCHARGE":
+        return curses.color_pair(COLOR_PAIR_CRITICAL) | curses.A_BOLD
+    if tier == "POTENTIAL_AUDIT":
+        return curses.color_pair(COLOR_PAIR_AUDIT) | curses.A_BOLD
+    if tier == "PASS":
+        return curses.color_pair(COLOR_PAIR_PASS)
+    return curses.A_NORMAL
 
 
 def apply_lmp_update(
@@ -164,7 +250,9 @@ def inspect_workspace(workspace_dir: Path) -> dict[str, Any]:
             manifest = entry / "MANIFEST.sha256"
             manifest_lines = 0
             if manifest.exists():
-                manifest_lines = len(manifest.read_text(encoding="utf-8", errors="replace").splitlines())
+                manifest_lines = len(
+                    manifest.read_text(encoding="utf-8", errors="replace").splitlines()
+                )
             repos.append(
                 {
                     "name": entry.name,
@@ -175,7 +263,9 @@ def inspect_workspace(workspace_dir: Path) -> dict[str, Any]:
 
     machine = os.uname().machine.lower()
     sysname = os.uname().sysname.lower()
-    is_android_arm64 = "android" in sysname or ("aarch64" in machine and Path("/data/data/com.termux").exists())
+    is_android_arm64 = "android" in sysname or (
+        "aarch64" in machine and Path("/data/data/com.termux").exists()
+    )
     workerd_note = (
         "Android arm64 detected: offload bun/vite build to Linux CI (ubuntu-latest)"
         if is_android_arm64
@@ -216,6 +306,41 @@ def render_summary_report(workspace_dir: Path) -> str:
     return "\n".join(lines)
 
 
+def check_citations_synergy(workspace_dir: Path, auditor_script: Path | None = None) -> tuple[str, int]:
+    """Run keystone-cit.py audit against workspace_dir; returns (message, status_code)."""
+    script = auditor_script
+    if script is None:
+        local_candidate = workspace_dir / "keystone-citation-auditor" / "keystone-cit.py"
+        sibling_candidate = workspace_dir.parent / "keystone-citation-auditor" / "keystone-cit.py"
+        if local_candidate.exists():
+            script = local_candidate
+        elif sibling_candidate.exists():
+            script = sibling_candidate
+        else:
+            return ("Citations: keystone-cit.py not found in workspace.", 2)
+
+    if not script.exists():
+        return ("Citations: keystone-cit.py not found.", 2)
+
+    try:
+        result = subprocess.run(
+            [sys.executable, str(script), "audit", str(workspace_dir), "--style", "all"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (f"Citations: audit execution failed ({exc}).", 2)
+
+    combined = f"{result.stdout}\n{result.stderr}".lower()
+    if result.returncode == 0:
+        return ("Citations: synchronized with ledger.", 0)
+    if "orphan" in combined or "deadwood" in combined:
+        return ("Citations: drift detected (orphans or deadwood).", 1)
+    return (f"Citations: audit exit {result.returncode}.", 1)
+
+
 class ForensicTUI:
     """Interactive curses TUI for Keystone Health Forensic Navigator."""
 
@@ -224,7 +349,7 @@ class ForensicTUI:
         "2:PII Scrubber",
         "3:LMP State",
         "4:PY2027 Rates",
-        "5:Repos & CI",
+        "5:Repos & Audit",
     ]
 
     def __init__(self, stdscr: Any, workspace_dir: Path, salt: str) -> None:
@@ -232,7 +357,10 @@ class ForensicTUI:
         self.workspace_dir = workspace_dir
         self.salt = salt
         self.tab_idx = 0
+        self.colors_enabled = False
+        self.citation_status: tuple[str, int] | None = None
         self.status_msg = "Keys: [1-5/Tab] Switch view | [e] Edit inputs | [a] Run action | [s] Save state | [q] Quit"
+        self._init_colors()
 
         # Tab 1: FMV Auditor state
         self.base_rate = 120.0
@@ -252,6 +380,19 @@ class ForensicTUI:
         self.next_version = int(self.lmp_state.get("version", 0)) + 1
         self.lmp_payload_note = "PY2027 rate audit snapshot"
         self.lmp_last_msg = "Initialized LMP ledger"
+
+    def _init_colors(self) -> None:
+        if curses.has_colors():
+            try:
+                curses.start_color()
+                curses.use_default_colors()
+                curses.init_pair(COLOR_PAIR_PASS, curses.COLOR_GREEN, -1)
+                curses.init_pair(COLOR_PAIR_AUDIT, curses.COLOR_YELLOW, -1)
+                curses.init_pair(COLOR_PAIR_CRITICAL, curses.COLOR_RED, -1)
+                curses.init_pair(COLOR_PAIR_HEADER, curses.COLOR_CYAN, -1)
+                self.colors_enabled = True
+            except curses.error:
+                self.colors_enabled = False
 
     def _load_lmp_state(self) -> dict[str, Any]:
         if self.state_file.exists():
@@ -339,28 +480,31 @@ class ForensicTUI:
                 self.next_version = int(self.lmp_state["version"]) + 1
             self.status_msg = msg
         elif self.tab_idx == 4:
-            self.status_msg = "Refreshed workspace & Android arm64 build status."
+            self.citation_status = check_citations_synergy(self.workspace_dir)
+            self.status_msg = self.citation_status[0]
 
-    def _draw_line(self, y: int, text: str) -> None:
+    def _draw_line(self, y: int, text: str, attr: int = curses.A_NORMAL) -> None:
         height, width = self.stdscr.getmaxyx()
         if 0 <= y < height - 1 and width > 1:
-            self.stdscr.addnstr(y, 1, text, width - 2)
+            self.stdscr.addnstr(y, 1, text, width - 2, attr)
 
     def draw(self) -> None:
         self.stdscr.erase()
+        header_attr = curses.color_pair(COLOR_PAIR_HEADER) | curses.A_BOLD if self.colors_enabled else curses.A_BOLD
         header = " | ".join(
             f"[{t}]" if idx == self.tab_idx else f" {t} "
             for idx, t in enumerate(self.TABS)
         )
-        self._draw_line(0, header)
+        self._draw_line(0, header, header_attr)
         self._draw_line(1, "-" * 78)
 
         if self.tab_idx == 0:
             r = self.fmv_result
+            tier_attr = variance_color_attr(r["tier"], self.colors_enabled)
             self._draw_line(3, "Forensic Pricing Auditor — FMV = Base * Modifier (45 CFR § 149 / NSA)")
             self._draw_line(4, f"MPFS Base Rate: ${self.base_rate:.2f} | NPI Modifier: {self.modifier:.4f}")
             self._draw_line(5, f"Computed FMV:   ${r['fmv']:.2f} | Billed Amount: ${r['billed']:.2f}")
-            self._draw_line(6, f"Variance:       {r['variance_pct']}% | Risk Tier: {r['tier']}")
+            self._draw_line(6, f"Variance:       {r['variance_pct']}% | Risk Tier: {r['tier']}", tier_attr)
             self._draw_line(8, "Thresholds: Pass (<15%) | Potential Audit (15%-40%) | Critical Overcharge (>40%)")
         elif self.tab_idx == 1:
             self._draw_line(3, "Local-First PII Scrubber (HMAC-SHA256 Pseudonymization)")
@@ -400,7 +544,17 @@ class ForensicTUI:
             ws = inspect_workspace(self.workspace_dir)
             self._draw_line(3, f"Workspace: {ws['workspace']}")
             self._draw_line(4, f"Build Gate: {ws['workerd_status']}")
-            y = 6
+            cit_msg, cit_code = self.citation_status or ("Citations: press [a] to run audit.", -1)
+            cit_attr = curses.A_NORMAL
+            if self.colors_enabled:
+                if cit_code == 0:
+                    cit_attr = curses.color_pair(COLOR_PAIR_PASS)
+                elif cit_code == 1:
+                    cit_attr = curses.color_pair(COLOR_PAIR_AUDIT) | curses.A_BOLD
+                elif cit_code == 2:
+                    cit_attr = curses.color_pair(COLOR_PAIR_CRITICAL) | curses.A_BOLD
+            self._draw_line(5, cit_msg, cit_attr)
+            y = 7
             for repo in ws["repos"][:10]:
                 self._draw_line(
                     y,
@@ -443,22 +597,32 @@ def main() -> None:
     )
     parser.add_argument(
         "--salt",
-        default=os.environ.get("KEYSTONE_PII_SALT", "keystone-local-salt"),
-        help="HMAC-SHA256 salt for PII pseudonymization",
+        default="",
+        help="Optional HMAC-SHA256 salt override when not using .keystone.salt",
     )
     parser.add_argument(
         "--summary",
         action="store_true",
         help="Print non-interactive summary report and exit",
     )
+    parser.add_argument(
+        "--require-salt-vault",
+        action="store_true",
+        help="Fail closed if .keystone.salt is missing in --workspace",
+    )
     args = parser.parse_args()
 
     workspace_dir = Path(args.workspace)
+    salt = SaltManager.get_salt(
+        workspace_dir=workspace_dir,
+        explicit_salt=args.salt or None,
+        require_vault=args.require_salt_vault,
+    )
     if args.summary:
         print(render_summary_report(workspace_dir))
         return
 
-    curses.wrapper(lambda stdscr: ForensicTUI(stdscr, workspace_dir, args.salt).run())
+    curses.wrapper(lambda stdscr: ForensicTUI(stdscr, workspace_dir, salt).run())
 
 
 if __name__ == "__main__":

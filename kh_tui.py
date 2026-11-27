@@ -491,6 +491,53 @@ def _inspect_git_repo(repo_dir: Path) -> tuple[bool, str, bool]:
     return True, branch, dirty
 
 
+def extract_finding_context(file_path: Path, record_id: str, salt: str, max_chars: int = 120) -> str:
+    """Return a PII-scrubbed single-line context snippet for record_id in file_path."""
+    try:
+        if not file_path.exists() or not file_path.is_file() or file_path.stat().st_size > 2_000_000:
+            return "context unavailable"
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return "context unavailable"
+
+    strong_keys = ("billed_amount", "actual_rate", "billed", "ssn", "email", "@")
+    fallback_keys = ("fmv", "base_rate")
+
+    anchor_idx = next(
+        (i for i, line in enumerate(lines) if record_id and record_id in line),
+        None,
+    )
+
+    if anchor_idx is not None:
+        window = lines[anchor_idx + 1 : anchor_idx + 8]
+        start_line_no = anchor_idx + 2
+    else:
+        window = lines
+        start_line_no = 1
+
+    selected = next(
+        ((i, line) for i, line in enumerate(window) if any(k in line.lower() for k in strong_keys)),
+        None,
+    )
+    if selected is None:
+        selected = next(
+            ((i, line) for i, line in enumerate(window) if any(k in line.lower() for k in fallback_keys)),
+            None,
+        )
+
+    if selected is not None:
+        offset, line = selected
+        context = f"L{start_line_no + offset}: {line.strip()}"
+    elif anchor_idx is not None:
+        context = f"L{anchor_idx + 1}: {lines[anchor_idx].strip()}"
+    else:
+        return "no matching line"
+
+    scrubbed = scrub_pii(context, salt)
+    return " ".join(scrubbed.split())[:max_chars]
+
+
+
 def inspect_workspace(workspace_dir: Path) -> dict[str, Any]:
     """Inspect repo health, live manifest integrity, git status, and Android arm64 build gate."""
     repos: list[dict[str, Any]] = []
@@ -623,6 +670,7 @@ class ForensicTUI:
         self.tab_idx = 0
         self.colors_enabled = False
         self.citation_status: tuple[str, int] | None = None
+        self.finding_idx = 0
         self.status_msg = "Keys: [1-5/Tab] Switch view | [e] Edit inputs | [a] Run action | [s] Save state | [q] Quit"
         self._init_colors()
 
@@ -744,8 +792,23 @@ class ForensicTUI:
                 self.next_version = int(self.lmp_state["version"]) + 1
             self.status_msg = msg
         elif self.tab_idx == 4:
-            self.citation_status = check_citations_synergy(self.workspace_dir)
-            self.status_msg = self.citation_status[0]
+            findings = scan_workspace_rates(self.workspace_dir)
+            if findings:
+                idx = self.finding_idx % len(findings)
+                selected = findings[idx]
+                fmv_val = float(selected["fmv"])
+                billed_val = float(selected["billed"])
+                self.base_rate = fmv_val
+                self.modifier = 1.0
+                self.billed_amount = billed_val
+                self.fmv_result = classify_variance(self.billed_amount, compute_fmv(self.base_rate, self.modifier))
+                self.tab_idx = 0
+                self.status_msg = (
+                    f"Loaded {selected['record_id']} ({selected['source']}) into FMV Audit -> {self.fmv_result['tier']}"
+                )
+            else:
+                self.citation_status = check_citations_synergy(self.workspace_dir)
+                self.status_msg = self.citation_status[0]
 
     def _draw_line(self, y: int, text: str, attr: int = curses.A_NORMAL) -> None:
         height, width = self.stdscr.getmaxyx()
@@ -828,7 +891,21 @@ class ForensicTUI:
                     f"  - {repo['name']}: git={branch_txt} | ok={repo['manifest_verified']} err={repo['manifest_issues']}",
                 )
                 y += 1
-            for item in flagged[:3]:
+            display_items = flagged if flagged else rate_findings
+            if display_items:
+                active_i = self.finding_idx % len(display_items)
+                active_item = display_items[active_i]
+                ctx_text = extract_finding_context(
+                    self.workspace_dir / str(active_item["source"]),
+                    str(active_item["record_id"]),
+                    self.salt,
+                )
+                self._draw_line(
+                    y,
+                    f"  [n] Finding {active_i + 1}/{len(display_items)} [a->FMV]: {ctx_text}",
+                )
+                y += 1
+            for item in display_items[:3]:
                 item_attr = variance_color_attr(str(item["tier"]), self.colors_enabled)
                 self._draw_line(
                     y,
@@ -859,6 +936,9 @@ class ForensicTUI:
                 self._run_active_action()
             elif key in (ord("s"), ord("S")):
                 self._save_lmp_state()
+            elif key in (ord("n"), ord("N")) and self.tab_idx == 4:
+                self.finding_idx += 1
+                self.status_msg = f"Selected finding index {self.finding_idx} ([a] loads into FMV Audit)."
 
 
 def main() -> None:

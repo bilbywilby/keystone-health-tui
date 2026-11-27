@@ -229,3 +229,41 @@ def test_scan_workspace_rates_and_variance(tmp_path: Path):
     assert findings[0]["tier"] == "CRITICAL_OVERCHARGE"
     assert findings[1]["tier"] == "POTENTIAL_AUDIT"
     assert findings[2]["tier"] == "PASS"
+
+
+def test_extract_finding_context_scrubs_pii(tmp_path: Path):
+    tui = load_tui_module()
+    claim_file = tmp_path / "claim_99213.md"
+    claim_file.write_text(
+        "# Claim Audit\n"
+        "- code: 99213\n"
+        "- fmv: $100.00\n"
+        "- billed_amount: $250.00 SSN 123-45-6789 Email patient@example.org\n",
+        encoding="utf-8",
+    )
+
+    ctx = tui.extract_finding_context(claim_file, "99213", "salt-unit-test")
+    assert "L4:" in ctx
+    assert "123-45-6789" not in ctx
+    assert "patient@example.org" not in ctx
+    assert "[SSN:" in ctx
+    assert "[EMAIL:" in ctx
+
+
+def test_extract_finding_context_scrubs_pii(tmp_path: Path):
+    tui = load_tui_module()
+    claim_file = tmp_path / "claim_99213.md"
+    claim_file.write_text(
+        "# Claim Audit\n"
+        "- code: 99213\n"
+        "- fmv: $100.00\n"
+        "- billed_amount: $250.00 SSN 123-45-6789 Email patient@example.org\n",
+        encoding="utf-8",
+    )
+
+    ctx = tui.extract_finding_context(claim_file, "99213", "salt-unit-test")
+    assert "L4:" in ctx
+    assert "123-45-6789" not in ctx
+    assert "patient@example.org" not in ctx
+    assert "[SSN:" in ctx
+    assert "[EMAIL:" in ctx

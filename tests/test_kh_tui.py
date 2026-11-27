@@ -1,6 +1,7 @@
 import curses
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import pytest
@@ -200,3 +201,31 @@ def test_inspect_workspace_live_manifest_and_git(tmp_path: Path, monkeypatch):
     summary = tui.render_summary_report(tmp_path)
     assert "main*" in summary
     assert "verified=1 issues=1" in summary
+
+
+def test_scan_workspace_rates_and_variance(tmp_path: Path):
+    tui = load_tui_module()
+    json_file = tmp_path / "claim_audit.json"
+    json_file.write_text(
+        json.dumps(
+            {
+                "claims": [
+                    {"code": "99213", "base_rate": 100.0, "modifier": 1.2, "billed_amount": 210.0},
+                    {"code": "99214", "fmv": 150.0, "billed": 155.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    md_file = tmp_path / "rate_note.md"
+    md_file.write_text(
+        "- fmv: $100.00\n- billed_amount: $130.00\n",
+        encoding="utf-8",
+    )
+
+    findings = tui.scan_workspace_rates(tmp_path)
+    assert len(findings) == 3
+    assert findings[0]["record_id"] == "99213"
+    assert findings[0]["tier"] == "CRITICAL_OVERCHARGE"
+    assert findings[1]["tier"] == "POTENTIAL_AUDIT"
+    assert findings[2]["tier"] == "PASS"

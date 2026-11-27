@@ -48,6 +48,19 @@ SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 NPI_PATTERN = re.compile(r"\b[12]\d{9}\b")
 EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+MD_KV_RE = re.compile(r"^\s*[-*#|\s]*([A-Za-z0-9_ -]{2,40})\s*[:|]\s*\$?([0-9]+(?:\.[0-9]+)?)\s*\|?\s*$")
+
+FMV_KEYS = ("fmv", "fmv_amount", "fair_market_value", "allowed_amount")
+BASE_RATE_KEYS = ("base_rate", "mpfs_base_rate")
+MODIFIER_KEYS = ("modifier", "npi_modifier")
+BILLED_KEYS = ("billed_amount", "billed", "actual_rate", "actual_amount", "charged_amount")
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+TIER_PRIORITY = {
+    "CRITICAL_OVERCHARGE": 0,
+    "POTENTIAL_AUDIT": 1,
+    "PASS": 2,
+    "INVALID_FMV": 3,
+}
 
 
 class SaltManager:
@@ -193,6 +206,154 @@ def classify_variance(billed_amount: float, fmv_amount: float) -> dict[str, Any]
         "variance_pct": variance_pct,
         "tier": tier,
     }
+
+
+def _to_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        cleaned = val.strip().lstrip("$").replace(",", "")
+        if not cleaned:
+            return None
+        try:
+            return float(cleaned)
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_from_mapping(mapping: dict[str, Any], source_label: str) -> list[dict[str, Any]]:
+    lowered = {str(k).strip().lower().replace(" ", "_"): v for k, v in mapping.items()}
+    fmv_val: float | None = None
+    for key in FMV_KEYS:
+        parsed = _to_float(lowered.get(key))
+        if parsed is not None and parsed > 0:
+            fmv_val = parsed
+            break
+
+    if fmv_val is None:
+        base_val: float | None = None
+        for key in BASE_RATE_KEYS:
+            parsed = _to_float(lowered.get(key))
+            if parsed is not None and parsed > 0:
+                base_val = parsed
+                break
+        if base_val is not None:
+            mod_val = 1.0
+            for key in MODIFIER_KEYS:
+                parsed_mod = _to_float(lowered.get(key))
+                if parsed_mod is not None and parsed_mod > 0:
+                    mod_val = parsed_mod
+                    break
+            fmv_val = compute_fmv(base_val, mod_val)
+
+    billed_val: float | None = None
+    for key in BILLED_KEYS:
+        parsed = _to_float(lowered.get(key))
+        if parsed is not None and parsed >= 0:
+            billed_val = parsed
+            break
+
+    findings: list[dict[str, Any]] = []
+    if fmv_val is not None and fmv_val > 0 and billed_val is not None:
+        v = classify_variance(billed_val, fmv_val)
+        record_id = str(mapping.get("code") or mapping.get("cpt") or mapping.get("id") or source_label)
+        findings.append(
+            {
+                "source": source_label,
+                "record_id": record_id,
+                "fmv": v["fmv"],
+                "billed": v["billed"],
+                "variance_pct": v["variance_pct"],
+                "tier": v["tier"],
+            }
+        )
+
+    for nested_val in mapping.values():
+        if isinstance(nested_val, dict):
+            findings.extend(_extract_from_mapping(nested_val, source_label))
+        elif isinstance(nested_val, list):
+            for item in nested_val:
+                if isinstance(item, dict):
+                    findings.extend(_extract_from_mapping(item, source_label))
+
+    return findings
+
+
+def extract_rate_findings(file_path: Path, workspace_dir: Path) -> list[dict[str, Any]]:
+    """Extract FMV and billed/actual rate pairs from a .json or .md file and classify variance."""
+    try:
+        if file_path.stat().st_size > 2_000_000:
+            return []
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    rel_label = str(file_path.relative_to(workspace_dir)) if file_path.is_relative_to(workspace_dir) else file_path.name
+    suffix = file_path.suffix.lower()
+
+    if suffix == ".json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(data, dict):
+            return _extract_from_mapping(data, rel_label)
+        if isinstance(data, list):
+            out: list[dict[str, Any]] = []
+            for item in data:
+                if isinstance(item, dict):
+                    out.extend(_extract_from_mapping(item, rel_label))
+            return out
+        return []
+
+    if suffix == ".md":
+        kv: dict[str, Any] = {}
+        for line in text.splitlines():
+            match = MD_KV_RE.match(line)
+            if match:
+                norm_key = match.group(1).strip().lower().replace(" ", "_")
+                parsed_num = _to_float(match.group(2))
+                if parsed_num is not None and norm_key not in kv:
+                    kv[norm_key] = parsed_num
+        return _extract_from_mapping(kv, rel_label) if kv else []
+
+    return []
+
+
+def scan_workspace_rates(workspace_dir: Path, max_files: int = 200) -> list[dict[str, Any]]:
+    """Crawl workspace .json and .md files for rate pairs and return variance findings sorted by risk."""
+    if not workspace_dir.exists() or not workspace_dir.is_dir():
+        return []
+
+    findings: list[dict[str, Any]] = []
+    scanned = 0
+
+    for root, dirs, files in os.walk(workspace_dir):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+        for fname in sorted(files):
+            if fname.startswith("."):
+                continue
+            fpath = Path(root) / fname
+            if fpath.suffix.lower() not in {".json", ".md"}:
+                continue
+            findings.extend(extract_rate_findings(fpath, workspace_dir))
+            scanned += 1
+            if scanned >= max_files:
+                break
+        if scanned >= max_files:
+            break
+
+    findings.sort(
+        key=lambda item: (
+            TIER_PRIORITY.get(str(item.get("tier", "")), 99),
+            -abs(float(item.get("variance_pct", 0.0))),
+            str(item.get("source", "")),
+        )
+    )
+    return findings
 
 
 def variance_color_attr(tier: str, colors_enabled: bool = True) -> int:
@@ -372,6 +533,8 @@ def inspect_workspace(workspace_dir: Path) -> dict[str, Any]:
 def render_summary_report(workspace_dir: Path) -> str:
     """Return a plain-text forensic summary suitable for CLI or TUI export."""
     ws = inspect_workspace(workspace_dir)
+    rate_findings = scan_workspace_rates(workspace_dir)
+    flagged = [f for f in rate_findings if f["tier"] in {"CRITICAL_OVERCHARGE", "POTENTIAL_AUDIT"}]
     lines = [
         "KEYSTONE HEALTH FORENSIC NAVIGATOR — TERMUX SUMMARY",
         f"Workspace: {ws['workspace']} ({ws['repo_count']} directories)",
@@ -388,6 +551,7 @@ def render_summary_report(workspace_dir: Path) -> str:
             f"OOP Max 2027: ${PY2027_METRICS['oop_max_self_only_2027']:,} / "
             f"${PY2027_METRICS['oop_max_family_2027']:,}"
         ),
+        f"Rate Findings: {len(rate_findings)} scanned ({len(flagged)} flagged)",
     ]
     for repo in ws["repos"]:
         dirty_tag = "*" if repo.get("git_dirty") else ""
@@ -396,6 +560,12 @@ def render_summary_report(workspace_dir: Path) -> str:
             f"  - {repo['name']}: git={branch_info} "
             f"manifest_lines={repo['manifest_lines']} "
             f"verified={repo['manifest_verified']} issues={repo['manifest_issues']}"
+        )
+    for item in flagged[:5]:
+        lines.append(
+            f"  [FLAG] {item['source']} ({item['record_id']}): "
+            f"FMV=${item['fmv']:.2f} Billed=${item['billed']:.2f} "
+            f"var={item['variance_pct']}% tier={item['tier']}"
         )
     return "\n".join(lines)
 
@@ -636,8 +806,10 @@ class ForensicTUI:
                 y += 1
         elif self.tab_idx == 4:
             ws = inspect_workspace(self.workspace_dir)
+            rate_findings = scan_workspace_rates(self.workspace_dir)
+            flagged = [f for f in rate_findings if f["tier"] in {"CRITICAL_OVERCHARGE", "POTENTIAL_AUDIT"}]
             self._draw_line(3, f"Workspace: {ws['workspace']}")
-            self._draw_line(4, f"Build Gate: {ws['workerd_status']}")
+            self._draw_line(4, f"Build Gate: {ws['workerd_status']} | Rate Pairs: {len(rate_findings)} ({len(flagged)} flagged)")
             cit_msg, cit_code = self.citation_status or ("Citations: press [a] to run audit.", -1)
             cit_attr = curses.A_NORMAL
             if self.colors_enabled:
@@ -649,11 +821,19 @@ class ForensicTUI:
                     cit_attr = curses.color_pair(COLOR_PAIR_CRITICAL) | curses.A_BOLD
             self._draw_line(5, cit_msg, cit_attr)
             y = 7
-            for repo in ws["repos"][:10]:
+            for repo in ws["repos"][:6]:
                 branch_txt = repo.get("git_branch", "none") if repo["has_git"] else "no-git"
                 self._draw_line(
                     y,
                     f"  - {repo['name']}: git={branch_txt} | ok={repo['manifest_verified']} err={repo['manifest_issues']}",
+                )
+                y += 1
+            for item in flagged[:3]:
+                item_attr = variance_color_attr(str(item["tier"]), self.colors_enabled)
+                self._draw_line(
+                    y,
+                    f"  [!] {item['record_id']} ({item['source']}): FMV=${item['fmv']:.2f} vs ${item['billed']:.2f} ({item['variance_pct']}%)",
+                    item_attr,
                 )
                 y += 1
 

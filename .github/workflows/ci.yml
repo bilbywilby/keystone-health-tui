@@ -1,0 +1,24 @@
+name: Keystone Health TUI Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-tui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install pytest
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir pytest
+      - name: Run pytest suite
+        run: |
+          set -euo pipefail
+          pytest -v

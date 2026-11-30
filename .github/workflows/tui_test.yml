@@ -43,6 +43,7 @@ jobs:
       - name: Run pytest suite
         run: |
           set -euo pipefail
+          python -m pip install --no-cache-dir pytest
           pytest -v
 
       - name: Verify CLI summary output on temp workspace
